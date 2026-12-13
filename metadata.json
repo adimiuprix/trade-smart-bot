@@ -1,0 +1,6 @@
+{
+  "name": "SentinelFutures Bot API",
+  "description": "Pure Express.js backend for a high-winrate, minimal-risk crypto futures trading bot with multi-indicator confluence, strict risk guardrails, paper/live execution, and backtesting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
