@@ -1,4 +1,16 @@
 import {
+  adxStrong,
+  and,
+  dmiBearish,
+  dmiBullish,
+  or,
+  quickRobustnessScore,
+  rsiAbove,
+  rsiBelow,
+  TrendCraft,
+} from 'trendcraft';
+import { toTrendCraftCandles } from './indicators.ts';
+import {
   closePositionAtPrice,
   computePerformanceStats,
   createPositionFromRisk,
@@ -12,6 +24,7 @@ import type {
   Candle,
   ClosedTrade,
   FuturesPosition,
+  TrendCraftBenchmarkSummary,
 } from './types.ts';
 
 export function runBacktest(params: {
@@ -93,6 +106,9 @@ export function runBacktest(params: {
 
     if (cooldownTicks > 0) {
       cooldownTicks -= 1;
+      if (cooldownTicks === 0) {
+        consecutiveLosses = 0;
+      }
     }
 
     // 2. Evaluate new signal only if flat
@@ -177,8 +193,37 @@ export function runBacktest(params: {
       : 0;
   const stats = computePerformanceStats(trades, config.initialBalance, maxDrawdownPct);
 
+  let trendcraftBenchmark: TrendCraftBenchmarkSummary | null = null;
+  try {
+    const tcResult = TrendCraft.from(toTrendCraftCandles(candles))
+      .strategy()
+      .entry(and(dmiBullish(), adxStrong(config.adxTrendThreshold), rsiBelow(58)))
+      .exit(or(dmiBearish(), rsiAbove(75)))
+      .backtest({
+        capital: config.initialBalance,
+        commission: config.takerFeeRate,
+        atrRisk: {
+          atrPeriod: 14,
+          atrStopMultiplier: config.stopLossAtrMultiplier,
+          atrTakeProfitMultiplier: config.tp1AtrMultiplier,
+          useEntryAtr: true,
+        },
+      });
+    const robustness = quickRobustnessScore(tcResult);
+    trendcraftBenchmark = {
+      trades: tcResult.trades.length,
+      winRatePct: Math.round(tcResult.winRate * 100) / 100,
+      profitFactor: Math.round(tcResult.profitFactor * 100) / 100,
+      robustnessGrade: robustness.grade,
+      robustnessScore: Math.round(robustness.compositeScore * 100) / 100,
+    };
+  } catch {
+    trendcraftBenchmark = null;
+  }
+
   return {
     symbol,
+    strategyEngine: 'trendcraft-confluence',
     candlesTested: candles.length - warmup,
     initialBalance: config.initialBalance,
     finalBalance,
@@ -190,6 +235,7 @@ export function runBacktest(params: {
       signalsEvaluated > 0
         ? Math.round((signalsTaken / signalsEvaluated) * 10000) / 100
         : 0,
+    trendcraftBenchmark,
     trades,
   };
 }

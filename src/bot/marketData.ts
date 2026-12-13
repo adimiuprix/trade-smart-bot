@@ -6,6 +6,7 @@ export const ALLOWED_SYMBOL_REGEX = /^[A-Z0-9]{2,12}(?:USDT|\/USDT(?::USDT)?)$/;
 export const DEFAULT_BOT_CONFIG: BotConfig = {
   symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
   timeframe: '15m',
+  pollIntervalMs: 15000,
   initialBalance: 10,
   fixedTradeMarginUsd: 1,
   maxRiskPerTradePct: 1.5,

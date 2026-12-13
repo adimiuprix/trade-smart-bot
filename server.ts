@@ -26,7 +26,6 @@ export function createApp() {
       endpoints: [
         'GET  /api/health',
         'GET  /api/market/:symbol',
-        'POST /api/market/:symbol/export',
         'GET  /api/bot/status',
         'GET  /api/bot/config',
         'PATCH /api/bot/config',

@@ -67,13 +67,7 @@ export function evaluateTradeRisk(params: {
 
   if (cooldownTicksRemaining > 0) {
     return reject(
-      `Cooldown active for ${cooldownTicksRemaining} more cycles after consecutive losses`,
-    );
-  }
-
-  if (consecutiveLosses >= config.consecutiveLossCooldownLimit) {
-    return reject(
-      `Consecutive loss guard triggered (${consecutiveLosses} losses >= limit ${config.consecutiveLossCooldownLimit})`,
+      `Cooldown active for ${cooldownTicksRemaining} more cycles after ${consecutiveLosses} consecutive losses`,
     );
   }
 

@@ -1,6 +1,13 @@
-import { resolveExchangeMode, submitFuturesOrder } from './exchangeAdapter.ts';
 import {
-  ALLOWED_SYMBOL_REGEX,
+  closeBitgetPosition,
+  executeBitgetPartialClose,
+  fetchBitgetExchangeSnapshot,
+  resolveExchangeMode,
+  submitFuturesOrder,
+  updateBitgetStopLoss,
+  type ExchangeSyncSnapshot,
+} from './exchangeAdapter.ts';
+import {
   DEFAULT_BOT_CONFIG,
   fetchBitgetMarketData,
   generateSyntheticCandles,
@@ -30,6 +37,17 @@ function roundUsd(value: number): number {
   return Math.round(value * 10000) / 10000;
 }
 
+export interface StartBotOptions {
+  resetCircuitBreaker?: boolean;
+  autoPoll?: boolean;
+  pollIntervalMs?: number;
+}
+
+export interface RunTickOptions {
+  priceOverrides?: Record<string, number>;
+  useLiveFeed?: boolean;
+}
+
 export class TradingBotEngine {
   private config: BotConfig;
   private running = false;
@@ -45,28 +63,24 @@ export class TradingBotEngine {
   private closedTrades: ClosedTrade[] = [];
   private lastSignals: Record<string, ConfluenceSignal> = {};
   private candlesBySymbol = new Map<string, Candle[]>();
+  private fundingBySymbol = new Map<string, number>();
   private lastUpdatedAt = new Date().toISOString();
+
+  private pollTimer: NodeJS.Timeout | null = null;
+  private tickInProgress = false;
+  private lastPollAt: string | null = null;
+  private lastPollSource: 'bitget-ccxt' | 'simulation' | null = null;
+  private lastPollError: string | null = null;
+  private lastExchangeSync: ExchangeSyncSnapshot | null = null;
 
   constructor(initialConfig: Partial<BotConfig> = {}) {
     this.config = { ...DEFAULT_BOT_CONFIG, ...initialConfig };
     this.equityUsd = this.config.initialBalance;
     this.dailyStartEquityUsd = this.config.initialBalance;
     this.peakEquityUsd = this.config.initialBalance;
-
-    for (const symbol of this.config.symbols) {
-      this.candlesBySymbol.set(
-        symbol,
-        generateSyntheticCandles({
-          symbol,
-          count: 280,
-          timeframe: this.config.timeframe,
-          regime: 'UPTREND_PULLBACK',
-        }),
-      );
-    }
   }
 
-  private getOrCreateCandles(symbol: string): Candle[] {
+  private getOrCreateSyntheticCandles(symbol: string): Candle[] {
     const existing = this.candlesBySymbol.get(symbol);
     if (existing && existing.length >= 60) {
       return existing;
@@ -107,6 +121,27 @@ export class TradingBotEngine {
     }
   }
 
+  private startPollingTimer(): void {
+    this.clearPollingTimer();
+    const intervalMs = this.config.pollIntervalMs;
+    this.pollTimer = setInterval(() => {
+      if (!this.running || this.tickInProgress) {
+        return;
+      }
+      void this.runTick({ useLiveFeed: true }).catch((err) => {
+        this.lastPollError = err instanceof Error ? err.message : 'Background polling error';
+      });
+    }, intervalMs);
+    this.pollTimer.unref();
+  }
+
+  private clearPollingTimer(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
   public getConfig(): BotConfig {
     return { ...this.config, symbols: [...this.config.symbols] };
   }
@@ -128,6 +163,18 @@ export class TradingBotEngine {
         throw new Error(`Invalid timeframe: ${patch.timeframe}`);
       }
       next.timeframe = patch.timeframe;
+    }
+
+    if (patch.pollIntervalMs !== undefined) {
+      if (
+        typeof patch.pollIntervalMs !== 'number' ||
+        !Number.isFinite(patch.pollIntervalMs) ||
+        patch.pollIntervalMs < 5000 ||
+        patch.pollIntervalMs > 300000
+      ) {
+        throw new Error('pollIntervalMs must be between 5000 and 300000 milliseconds');
+      }
+      next.pollIntervalMs = Math.floor(patch.pollIntervalMs);
     }
 
     if (patch.fixedTradeMarginUsd !== undefined) {
@@ -218,34 +265,57 @@ export class TradingBotEngine {
     }
 
     this.config = next;
-    for (const sym of this.config.symbols) {
-      this.getOrCreateCandles(sym);
+    if (this.running && this.pollTimer) {
+      this.startPollingTimer();
     }
     this.lastUpdatedAt = new Date().toISOString();
     return this.getConfig();
   }
 
-  public start(resetCircuitBreaker = false): { running: boolean; message: string } {
-    if (resetCircuitBreaker) {
+  public start(options: boolean | StartBotOptions = false): {
+    running: boolean;
+    autoPoll: boolean;
+    pollIntervalMs: number;
+    message: string;
+  } {
+    const opts: StartBotOptions =
+      typeof options === 'boolean' ? { resetCircuitBreaker: options } : options;
+
+    if (opts.resetCircuitBreaker) {
       this.dailyStartEquityUsd = this.equityUsd;
       this.dailyRealizedPnlUsd = 0;
       this.consecutiveLosses = 0;
       this.cooldownTicksRemaining = 0;
     }
+
+    if (opts.pollIntervalMs !== undefined) {
+      this.updateConfig({ pollIntervalMs: opts.pollIntervalMs });
+    }
+
     this.running = true;
+    const autoPoll = opts.autoPoll !== false;
+    if (autoPoll) {
+      this.startPollingTimer();
+    } else {
+      this.clearPollingTimer();
+    }
+
     this.lastUpdatedAt = new Date().toISOString();
     return {
       running: this.running,
-      message: resetCircuitBreaker
-        ? 'Autonomous trading bot started and daily risk counters reset'
-        : 'Autonomous trading bot started',
+      autoPoll,
+      pollIntervalMs: this.config.pollIntervalMs,
+      message: opts.resetCircuitBreaker
+        ? 'Autonomous Bitget trading bot started and daily risk counters reset'
+        : 'Autonomous Bitget trading bot started',
     };
   }
 
   public stop(): { running: boolean; message: string } {
     this.running = false;
+    this.clearPollingTimer();
     this.lastUpdatedAt = new Date().toISOString();
-    return { running: this.running, message: 'Autonomous trading bot paused' };
+    return { running: this.running, message: 'Autonomous trading bot paused and polling stopped' };
   }
 
   public getStatus() {
@@ -271,6 +341,15 @@ export class TradingBotEngine {
       mode: resolveExchangeMode(),
       marketDataProvider: 'bitget-ccxt',
       tickCounter: this.tickCounter,
+      polling: {
+        schedulerActive: this.pollTimer !== null,
+        intervalMs: this.config.pollIntervalMs,
+        tickInProgress: this.tickInProgress,
+        lastPollAt: this.lastPollAt,
+        lastPollSource: this.lastPollSource,
+        lastPollError: this.lastPollError,
+      },
+      exchangeSync: this.lastExchangeSync,
       account: {
         realizedBalanceUsd: roundUsd(this.equityUsd),
         unrealizedPnlUsd,
@@ -325,27 +404,16 @@ export class TradingBotEngine {
       limit: params.limit ?? 260,
     });
 
-    if (live) {
-      this.candlesBySymbol.set(symbol, live.candles);
-      return {
-        ...live,
-        candlesCount: live.candles.length,
-        latestCandle: live.candles[live.candles.length - 1],
-      };
+    if (!live) {
+      throw new Error(`Failed to fetch real Bitget market data for ${toBitgetCcxtSymbol(symbol)}`);
     }
 
-    const fallbackCandles = this.getOrCreateCandles(symbol);
+    this.candlesBySymbol.set(symbol, live.candles);
+    this.fundingBySymbol.set(symbol, live.fundingRatePct);
     return {
-      source: 'synthetic-fallback' as const,
-      symbol,
-      ccxtSymbol: toBitgetCcxtSymbol(symbol),
-      timeframe,
-      candles: fallbackCandles,
-      candlesCount: fallbackCandles.length,
-      latestCandle: fallbackCandles[fallbackCandles.length - 1],
-      fundingRatePct: 0.01,
-      lastPrice: fallbackCandles[fallbackCandles.length - 1].close,
-      fetchedAt: new Date().toISOString(),
+      ...live,
+      candlesCount: live.candles.length,
+      latestCandle: live.candles[live.candles.length - 1],
     };
   }
 
@@ -355,7 +423,7 @@ export class TradingBotEngine {
     fundingRatePct?: number;
     useLiveFeed?: boolean;
   }): Promise<{
-    dataSource: 'bitget-ccxt' | 'custom-candles' | 'synthetic-fallback';
+    dataSource: 'bitget-ccxt' | 'custom-candles' | 'synthetic-test';
     ccxtSymbol: string;
     signal: ConfluenceSignal;
     riskPreview: RiskEvaluation | null;
@@ -366,7 +434,7 @@ export class TradingBotEngine {
 
     let candles = params.candles;
     let fundingRatePct = params.fundingRatePct;
-    let dataSource: 'bitget-ccxt' | 'custom-candles' | 'synthetic-fallback' = 'custom-candles';
+    let dataSource: 'bitget-ccxt' | 'custom-candles' | 'synthetic-test' = 'custom-candles';
 
     if (!candles) {
       if (useLiveFeed) {
@@ -375,16 +443,17 @@ export class TradingBotEngine {
           timeframe: this.config.timeframe,
           limit: 260,
         });
-        if (live) {
-          this.candlesBySymbol.set(symbol, live.candles);
-          candles = live.candles;
-          fundingRatePct = fundingRatePct ?? live.fundingRatePct;
-          dataSource = 'bitget-ccxt';
+        if (!live) {
+          throw new Error(`Failed to fetch real Bitget market data for ${ccxtSymbol}`);
         }
-      }
-      if (!candles) {
-        candles = this.getOrCreateCandles(symbol);
-        dataSource = 'synthetic-fallback';
+        this.candlesBySymbol.set(symbol, live.candles);
+        this.fundingBySymbol.set(symbol, live.fundingRatePct);
+        candles = live.candles;
+        fundingRatePct = fundingRatePct ?? live.fundingRatePct;
+        dataSource = 'bitget-ccxt';
+      } else {
+        candles = this.getOrCreateSyntheticCandles(symbol);
+        dataSource = 'synthetic-test';
       }
     }
 
@@ -392,7 +461,7 @@ export class TradingBotEngine {
       symbol,
       candles,
       config: this.config,
-      fundingRatePct: fundingRatePct ?? 0.01,
+      fundingRatePct: fundingRatePct ?? this.fundingBySymbol.get(symbol) ?? 0.01,
     });
     this.lastSignals[symbol] = signal;
 
@@ -444,11 +513,31 @@ export class TradingBotEngine {
   }> {
     const symbol = normalizeCanonicalSymbol(params.symbol);
 
-    const candles = this.getOrCreateCandles(symbol);
+    let candles = this.candlesBySymbol.get(symbol);
+    let fundingRatePct = this.fundingBySymbol.get(symbol) ?? 0.01;
+    if (params.entryPrice === undefined || params.stopLoss === undefined || !candles) {
+      const live = await fetchBitgetMarketData({
+        symbol,
+        timeframe: this.config.timeframe,
+        limit: 260,
+      });
+      if (live) {
+        candles = live.candles;
+        fundingRatePct = live.fundingRatePct;
+        this.candlesBySymbol.set(symbol, live.candles);
+        this.fundingBySymbol.set(symbol, live.fundingRatePct);
+      } else if (params.entryPrice === undefined || params.stopLoss === undefined) {
+        throw new Error(`Unable to fetch live Bitget price for executing order on ${symbol}`);
+      } else {
+        candles = this.getOrCreateSyntheticCandles(symbol);
+      }
+    }
+
     const analysis = analyzeConfluenceSignal({
       symbol,
       candles,
       config: this.config,
+      fundingRatePct,
     });
 
     const entryPrice = params.entryPrice ?? analysis.entryPrice;
@@ -521,14 +610,31 @@ export class TradingBotEngine {
     };
   }
 
-  public closePosition(positionId: string, overrideExitPrice?: number): ClosedTrade {
+  public async closePosition(positionId: string, overrideExitPrice?: number): Promise<ClosedTrade> {
     const idx = this.openPositions.findIndex((p) => p.id === positionId);
     if (idx === -1) {
       throw new Error(`Open position not found: ${positionId}`);
     }
 
     const pos = this.openPositions[idx];
-    const exitPrice = overrideExitPrice ?? pos.currentPrice;
+    let exitPrice = overrideExitPrice;
+    if (exitPrice === undefined) {
+      const live = await fetchBitgetMarketData({
+        symbol: pos.symbol,
+        timeframe: this.config.timeframe,
+        limit: 60,
+      }).catch(() => null);
+      exitPrice = live ? live.lastPrice : pos.currentPrice;
+    }
+
+    if (pos.mode === 'LIVE' || pos.mode === 'TESTNET') {
+      await closeBitgetPosition({
+        symbol: pos.symbol,
+        side: pos.side,
+        quantity: pos.remainingQuantity,
+      });
+    }
+
     const { closedTrade, cashDeltaUsd } = closePositionAtPrice({
       position: pos,
       exitPrice,
@@ -558,12 +664,11 @@ export class TradingBotEngine {
     return closedTrade;
   }
 
-  private advanceSymbolCandle(symbol: string, customPrice?: number): Candle {
-    const series = this.getOrCreateCandles(symbol);
+  private advanceSyntheticCandle(symbol: string, customPrice?: number): Candle {
+    const series = this.getOrCreateSyntheticCandles(symbol);
     const last = series[series.length - 1];
     const nextTs = last.timestamp + 15 * 60_000;
 
-    // Gentle deterministic wave continuation for simulation ticks
     const stepIdx = series.length + this.tickCounter;
     const drift =
       customPrice !== undefined
@@ -586,103 +691,240 @@ export class TradingBotEngine {
     return candle;
   }
 
-  public async runTick(priceOverrides?: Record<string, number>) {
-    this.tickCounter += 1;
-    if (this.cooldownTicksRemaining > 0) {
-      this.cooldownTicksRemaining -= 1;
+  private async syncLivePositionLifecycle(prevPos: FuturesPosition, nextPos: FuturesPosition): Promise<void> {
+    if (nextPos.mode !== 'LIVE' && nextPos.mode !== 'TESTNET') {
+      return;
     }
 
-    const latestCandles = new Map<string, Candle>();
-    for (const symbol of this.config.symbols) {
-      const override = priceOverrides?.[symbol];
-      latestCandles.set(symbol, this.advanceSymbolCandle(symbol, override));
+    if (!prevPos.tp1Hit && nextPos.tp1Hit) {
+      const tp1ClosedQty = Math.max(
+        0,
+        Math.round((prevPos.remainingQuantity - nextPos.remainingQuantity) * 1_000_000) / 1_000_000,
+      );
+      if (tp1ClosedQty > 0) {
+        await executeBitgetPartialClose({
+          symbol: nextPos.symbol,
+          side: nextPos.side,
+          quantity: tp1ClosedQty,
+        }).catch((err) => {
+          this.lastPollError = err instanceof Error ? err.message : 'Failed to execute TP1 on Bitget';
+        });
+      }
+      if (nextPos.remainingQuantity > 0) {
+        await updateBitgetStopLoss({
+          symbol: nextPos.symbol,
+          side: nextPos.side,
+          quantity: nextPos.remainingQuantity,
+          stopLoss: nextPos.stopLoss,
+        }).catch((err) => {
+          this.lastPollError = err instanceof Error ? err.message : 'Failed to move SL to breakeven on Bitget';
+        });
+      }
+      return;
     }
 
-    // 1. Step open positions (SL, TP1 partial + breakeven, trailing stop, TP2)
-    const closedThisTick: ClosedTrade[] = [];
-    const remainingOpen: FuturesPosition[] = [];
-
-    for (const pos of this.openPositions) {
-      const candle = latestCandles.get(pos.symbol) ?? this.advanceSymbolCandle(pos.symbol, priceOverrides?.[pos.symbol]);
-      const step = stepPositionWithCandle({
-        position: pos,
-        candle,
-        config: this.config,
+    if (nextPos.stopLoss !== prevPos.stopLoss && nextPos.remainingQuantity > 0) {
+      await updateBitgetStopLoss({
+        symbol: nextPos.symbol,
+        side: nextPos.side,
+        quantity: nextPos.remainingQuantity,
+        stopLoss: nextPos.stopLoss,
+      }).catch((err) => {
+        this.lastPollError = err instanceof Error ? err.message : 'Failed to update trailing SL on Bitget';
       });
+    }
+  }
 
-      this.equityUsd = roundUsd(this.equityUsd + step.realizedDeltaUsd);
-      this.dailyRealizedPnlUsd = roundUsd(this.dailyRealizedPnlUsd + step.realizedDeltaUsd);
+  public async runTick(options: Record<string, number> | RunTickOptions = {}) {
+    if (this.tickInProgress) {
+      throw new Error('A market polling tick is already in progress');
+    }
 
-      if (step.closedTrade) {
-        step.closedTrade.returnOnEquityPct =
-          this.equityUsd > 0 ? roundUsd((step.closedTrade.netPnlUsd / this.equityUsd) * 100) : 0;
-        closedThisTick.push(step.closedTrade);
-        this.closedTrades.unshift(step.closedTrade);
-        if (step.closedTrade.netPnlUsd <= 0) {
-          this.consecutiveLosses += 1;
-          if (this.consecutiveLosses >= this.config.consecutiveLossCooldownLimit) {
-            this.cooldownTicksRemaining = 4;
-          }
-        } else {
+    const normalizedOpts: RunTickOptions =
+      'priceOverrides' in options || 'useLiveFeed' in options
+        ? (options as RunTickOptions)
+        : {
+            priceOverrides: Object.keys(options).length > 0 ? (options as Record<string, number>) : undefined,
+          };
+
+    const priceOverrides = normalizedOpts.priceOverrides;
+    const useLiveFeed = normalizedOpts.useLiveFeed ?? !priceOverrides;
+
+    this.tickInProgress = true;
+    try {
+      this.tickCounter += 1;
+      if (this.cooldownTicksRemaining > 0) {
+        this.cooldownTicksRemaining -= 1;
+        if (this.cooldownTicksRemaining === 0) {
           this.consecutiveLosses = 0;
         }
-      } else if (step.updatedPosition) {
-        remainingOpen.push(step.updatedPosition);
       }
-    }
-    this.openPositions = remainingOpen;
 
-    // 2. Scan watchlist for new high-confluence entries if bot is RUNNING
-    const openedThisTick: FuturesPosition[] = [];
-    const signals: Record<string, { action: string; confidence: number; regime: string }> = {};
+      const symbolsToPoll = Array.from(
+        new Set([...this.config.symbols, ...this.openPositions.map((p) => p.symbol)]),
+      );
 
-    for (const symbol of this.config.symbols) {
-      const candles = this.getOrCreateCandles(symbol);
-      const signal = analyzeConfluenceSignal({
-        symbol,
-        candles,
-        config: this.config,
-      });
-      this.lastSignals[symbol] = signal;
-      signals[symbol] = {
-        action: signal.action,
-        confidence: signal.confidence,
-        regime: signal.regime,
-      };
+      const latestCandles = new Map<string, Candle>();
+      const failedSymbols = new Set<string>();
+      const symbolPrices: Record<string, number> = {};
 
-      if (
-        this.running &&
-        signal.action !== 'HOLD' &&
-        signal.stopLoss !== null &&
-        signal.takeProfit1 !== null &&
-        signal.takeProfit2 !== null
-      ) {
-        const res = await this.executeOrder({
-          symbol,
-          side: signal.action,
-          entryPrice: signal.entryPrice,
-          stopLoss: signal.stopLoss,
-          takeProfit1: signal.takeProfit1,
-          takeProfit2: signal.takeProfit2,
-          confidence: signal.confidence,
+      if (useLiveFeed) {
+        const results = await Promise.all(
+          symbolsToPoll.map(async (symbol) => {
+            const live = await fetchBitgetMarketData({
+              symbol,
+              timeframe: this.config.timeframe,
+              limit: 260,
+            });
+            return { symbol, live };
+          }),
+        );
+
+        let anySuccess = false;
+        for (const { symbol, live } of results) {
+          if (live && live.candles.length >= 60) {
+            anySuccess = true;
+            this.candlesBySymbol.set(symbol, live.candles);
+            this.fundingBySymbol.set(symbol, live.fundingRatePct);
+            const latest = live.candles[live.candles.length - 1];
+            latestCandles.set(symbol, latest);
+            symbolPrices[symbol] = live.lastPrice;
+          } else {
+            failedSymbols.add(symbol);
+          }
+        }
+
+        if (resolveExchangeMode() !== 'PAPER') {
+          this.lastExchangeSync = await fetchBitgetExchangeSnapshot().catch(() => null);
+        }
+
+        this.lastPollAt = new Date().toISOString();
+        this.lastPollSource = 'bitget-ccxt';
+        this.lastPollError =
+          failedSymbols.size > 0
+            ? `Failed to fetch live Bitget data for: ${Array.from(failedSymbols).join(', ')}`
+            : null;
+
+        if (!anySuccess && symbolsToPoll.length > 0) {
+          throw new Error(this.lastPollError ?? 'Bitget market polling failed for all symbols');
+        }
+      } else {
+        for (const symbol of symbolsToPoll) {
+          const override = priceOverrides?.[symbol];
+          const candle = this.advanceSyntheticCandle(symbol, override);
+          latestCandles.set(symbol, candle);
+          symbolPrices[symbol] = candle.close;
+        }
+        this.lastPollAt = new Date().toISOString();
+        this.lastPollSource = 'simulation';
+        this.lastPollError = null;
+      }
+
+      // 1. Step open positions with latest candle (SL, TP1 partial + breakeven, trailing stop, TP2)
+      const closedThisTick: ClosedTrade[] = [];
+      const remainingOpen: FuturesPosition[] = [];
+
+      for (const pos of this.openPositions) {
+        const candle = latestCandles.get(pos.symbol);
+        if (!candle) {
+          remainingOpen.push(pos);
+          continue;
+        }
+
+        const step = stepPositionWithCandle({
+          position: pos,
+          candle,
+          config: this.config,
         });
-        if (res.accepted && res.position) {
-          openedThisTick.push(res.position);
+
+        this.equityUsd = roundUsd(this.equityUsd + step.realizedDeltaUsd);
+        this.dailyRealizedPnlUsd = roundUsd(this.dailyRealizedPnlUsd + step.realizedDeltaUsd);
+
+        if (step.closedTrade) {
+          step.closedTrade.returnOnEquityPct =
+            this.equityUsd > 0 ? roundUsd((step.closedTrade.netPnlUsd / this.equityUsd) * 100) : 0;
+          closedThisTick.push(step.closedTrade);
+          this.closedTrades.unshift(step.closedTrade);
+          if (step.closedTrade.netPnlUsd <= 0) {
+            this.consecutiveLosses += 1;
+            if (this.consecutiveLosses >= this.config.consecutiveLossCooldownLimit) {
+              this.cooldownTicksRemaining = 4;
+            }
+          } else {
+            this.consecutiveLosses = 0;
+          }
+        } else if (step.updatedPosition) {
+          await this.syncLivePositionLifecycle(pos, step.updatedPosition);
+          remainingOpen.push(step.updatedPosition);
         }
       }
+      this.openPositions = remainingOpen;
+
+      // 2. Scan watchlist for new high-confluence entries if bot is RUNNING
+      const openedThisTick: FuturesPosition[] = [];
+      const signals: Record<string, { action: string; confidence: number; regime: string }> = {};
+
+      for (const symbol of this.config.symbols) {
+        if (failedSymbols.has(symbol)) {
+          continue;
+        }
+        const candles = this.candlesBySymbol.get(symbol);
+        if (!candles || candles.length < 60) {
+          continue;
+        }
+
+        const signal = analyzeConfluenceSignal({
+          symbol,
+          candles,
+          config: this.config,
+          fundingRatePct: this.fundingBySymbol.get(symbol) ?? 0.01,
+        });
+        this.lastSignals[symbol] = signal;
+        signals[symbol] = {
+          action: signal.action,
+          confidence: signal.confidence,
+          regime: signal.regime,
+        };
+
+        if (
+          this.running &&
+          signal.action !== 'HOLD' &&
+          signal.stopLoss !== null &&
+          signal.takeProfit1 !== null &&
+          signal.takeProfit2 !== null
+        ) {
+          const res = await this.executeOrder({
+            symbol,
+            side: signal.action,
+            entryPrice: signal.entryPrice,
+            stopLoss: signal.stopLoss,
+            takeProfit1: signal.takeProfit1,
+            takeProfit2: signal.takeProfit2,
+            confidence: signal.confidence,
+          });
+          if (res.accepted && res.position) {
+            openedThisTick.push(res.position);
+          }
+        }
+      }
+
+      this.updateDrawdownMetrics();
+      this.lastUpdatedAt = new Date().toISOString();
+
+      return {
+        tick: this.tickCounter,
+        running: this.running,
+        dataSource: this.lastPollSource,
+        prices: symbolPrices,
+        signals,
+        openedPositions: openedThisTick,
+        closedTrades: closedThisTick,
+        equityUsd: roundUsd(this.equityUsd),
+        openPositionsCount: this.openPositions.length,
+        pollError: this.lastPollError,
+      };
+    } finally {
+      this.tickInProgress = false;
     }
-
-    this.updateDrawdownMetrics();
-    this.lastUpdatedAt = new Date().toISOString();
-
-    return {
-      tick: this.tickCounter,
-      running: this.running,
-      signals,
-      openedPositions: openedThisTick,
-      closedTrades: closedThisTick,
-      equityUsd: roundUsd(this.equityUsd),
-      openPositionsCount: this.openPositions.length,
-    };
   }
 }

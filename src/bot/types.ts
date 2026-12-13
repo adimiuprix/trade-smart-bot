@@ -16,6 +16,7 @@ export interface Candle {
 export interface BotConfig {
   symbols: string[];
   timeframe: Timeframe;
+  pollIntervalMs: number;
   initialBalance: number;
   fixedTradeMarginUsd: number;
   maxRiskPerTradePct: number;
@@ -58,6 +59,16 @@ export interface AdxSnapshot {
   minusDI: number;
 }
 
+export interface SupertrendSnapshot {
+  value: number;
+  direction: 1 | -1;
+}
+
+export interface PerfectOrderSnapshot {
+  type: 'bullish' | 'bearish' | 'none';
+  strength: number;
+}
+
 export interface IndicatorSnapshot {
   price: number;
   ema9: number;
@@ -71,6 +82,10 @@ export interface IndicatorSnapshot {
   bollinger: BollingerBands;
   macd: MacdSnapshot;
   adx: AdxSnapshot;
+  supertrend: SupertrendSnapshot;
+  choppinessIndex: number;
+  perfectOrder: PerfectOrderSnapshot;
+  trendcraftScore: number;
   volumeRatio: number;
 }
 
@@ -84,6 +99,7 @@ export interface ConfluenceFactor {
 
 export interface ConfluenceSignal {
   symbol: string;
+  strategyEngine: 'trendcraft-confluence';
   action: SignalAction;
   confidence: number;
   regime: MarketRegime;
@@ -179,8 +195,17 @@ export interface PerformanceStats {
   avgLossUsd: number;
 }
 
+export interface TrendCraftBenchmarkSummary {
+  trades: number;
+  winRatePct: number;
+  profitFactor: number;
+  robustnessGrade: string;
+  robustnessScore: number;
+}
+
 export interface BacktestReport {
   symbol: string;
+  strategyEngine: 'trendcraft-confluence';
   candlesTested: number;
   initialBalance: number;
   finalBalance: number;
@@ -189,5 +214,6 @@ export interface BacktestReport {
   signalsEvaluated: number;
   signalsTaken: number;
   selectivityPct: number;
+  trendcraftBenchmark: TrendCraftBenchmarkSummary | null;
   trades: ClosedTrade[];
 }

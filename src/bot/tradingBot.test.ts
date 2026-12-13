@@ -11,7 +11,7 @@ import {
   calculateRSISeries,
   computeIndicatorSnapshot,
 } from './indicators.ts';
-import { resolveSafeDatasetPath } from './datasetStore.ts';
+import { TradingBotEngine } from './botEngine.ts';
 import {
   DEFAULT_BOT_CONFIG,
   generateSyntheticCandles,
@@ -22,12 +22,19 @@ import { createPositionFromRisk, stepPositionWithCandle } from './positionManage
 import { evaluateTradeRisk } from './riskManager.ts';
 import { analyzeConfluenceSignal } from './strategy.ts';
 
-test('datasetStore blocks path traversal outside /data directory', () => {
-  assert.throws(() => resolveSafeDatasetPath('../secret.json'));
-  assert.throws(() => resolveSafeDatasetPath('/etc/passwd.json'));
-  assert.throws(() => resolveSafeDatasetPath('bad.txt'));
-  const validPath = resolveSafeDatasetPath('joeusdt_perp_7d_15m.json');
-  assert.ok(validPath.endsWith('/data/joeusdt_perp_7d_15m.json'));
+test('TradingBotEngine scheduler starts polling and stops cleanly without JSON storage', () => {
+  const engine = new TradingBotEngine();
+  assert.throws(() => engine.updateConfig({ pollIntervalMs: 1000 }));
+
+  const started = engine.start({ pollIntervalMs: 10000 });
+  assert.equal(started.running, true);
+  assert.equal(started.autoPoll, true);
+  assert.equal(started.pollIntervalMs, 10000);
+  assert.equal(engine.getStatus().polling.schedulerActive, true);
+
+  const stopped = engine.stop();
+  assert.equal(stopped.running, false);
+  assert.equal(engine.getStatus().polling.schedulerActive, false);
 });
 
 test('Bitget CCXT symbol normalization handles canonical and unified swap formats', () => {
@@ -58,6 +65,9 @@ test('indicators calculate valid EMA, RSI, ATR, Bollinger, and ADX', () => {
   assert.ok(atr > 0);
   assert.ok(adx.adx >= 0 && adx.adx <= 100);
   assert.ok(snapshot.ema50 > snapshot.ema200);
+  assert.ok(snapshot.supertrend.direction === 1 || snapshot.supertrend.direction === -1);
+  assert.ok(snapshot.choppinessIndex >= 0 && snapshot.choppinessIndex <= 100);
+  assert.ok(typeof snapshot.trendcraftScore === 'number');
 });
 
 test('strategy filters out ranging chop markets with HOLD', () => {
@@ -118,7 +128,7 @@ test('risk manager enforces 1 USDT margin on 10 USDT capital, risk cap, and circ
   assert.equal(haltedByDrawdown.approved, false);
   assert.match(haltedByDrawdown.reason, /circuit breaker/i);
 
-  // Consecutive loss guard
+  // Consecutive loss cooldown guard
   const haltedByLossStreak = evaluateTradeRisk({
     symbol: 'BTCUSDT',
     side: 'LONG',
@@ -128,6 +138,7 @@ test('risk manager enforces 1 USDT margin on 10 USDT capital, risk cap, and circ
     context: {
       ...baseContext,
       consecutiveLosses: 2,
+      cooldownTicksRemaining: 4,
     },
   });
   assert.equal(haltedByLossStreak.approved, false);
@@ -257,7 +268,7 @@ test('Express API serves pure JSON endpoints end-to-end without views', async ()
     assert.equal(rootJson.architecture, 'pure-backend-json-api');
     assert.equal(rootJson.marketDataProvider, 'bitget-ccxt');
 
-    // 2. Fetch Bitget market snapshot (returns live bitget-ccxt or synthetic-fallback offline)
+    // 2. Fetch real Bitget market snapshot via CCXT
     const marketRes = await fetch(`${base}/api/market/BTCUSDT?timeframe=15m&limit=100`);
     assert.equal(marketRes.status, 200);
     const marketJson = (await marketRes.json()) as {
@@ -265,22 +276,56 @@ test('Express API serves pure JSON endpoints end-to-end without views', async ()
       ccxtSymbol: string;
       candlesCount: number;
       source: string;
+      lastPrice: number;
     };
     assert.equal(marketJson.symbol, 'BTCUSDT');
     assert.equal(marketJson.ccxtSymbol, 'BTC/USDT:USDT');
+    assert.equal(marketJson.source, 'bitget-ccxt');
     assert.ok(marketJson.candlesCount >= 60);
+    assert.ok(marketJson.lastPrice > 0);
 
-    // 3. Analyze market
+    // 2b. Verify removed JSON export route returns 404
+    const exportRes = await fetch(`${base}/api/market/BTCUSDT/export`, { method: 'POST' });
+    assert.equal(exportRes.status, 404);
+
+    // 3. Analyze market with live Bitget CCXT feed
     const analyzeRes = await fetch(`${base}/api/strategy/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol: 'BTCUSDT', useLiveFeed: false }),
+      body: JSON.stringify({ symbol: 'BTCUSDT', useLiveFeed: true }),
     });
     assert.equal(analyzeRes.status, 200);
-    const analyzeJson = (await analyzeRes.json()) as { signal: { symbol: string; confidence: number } };
+    const analyzeJson = (await analyzeRes.json()) as {
+      dataSource: string;
+      signal: { symbol: string; confidence: number };
+    };
+    assert.equal(analyzeJson.dataSource, 'bitget-ccxt');
     assert.equal(analyzeJson.signal.symbol, 'BTCUSDT');
 
-    // 3. Config validation rejects reckless leverage > 10
+    // 3b. Run live Bitget polling tick & verify scheduler start/stop
+    const tickRes = await fetch(`${base}/api/bot/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ useLiveFeed: true }),
+    });
+    assert.equal(tickRes.status, 200);
+    const tickJson = (await tickRes.json()) as {
+      dataSource: string;
+      prices: Record<string, number>;
+    };
+    assert.equal(tickJson.dataSource, 'bitget-ccxt');
+    assert.ok(tickJson.prices.BTCUSDT > 0);
+
+    const startRes = await fetch(`${base}/api/bot/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pollIntervalMs: 15000 }),
+    });
+    assert.equal(startRes.status, 200);
+    const stopRes = await fetch(`${base}/api/bot/stop`, { method: 'POST' });
+    assert.equal(stopRes.status, 200);
+
+    // 4. Config validation rejects reckless leverage > 10
     const badCfgRes = await fetch(`${base}/api/bot/config`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -288,7 +333,7 @@ test('Express API serves pure JSON endpoints end-to-end without views', async ()
     });
     assert.equal(badCfgRes.status, 400);
 
-    // 4. Execute risk-checked order & close it
+    // 5. Execute risk-checked order & close it
     const execRes = await fetch(`${base}/api/orders/execute`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -315,16 +360,38 @@ test('Express API serves pure JSON endpoints end-to-end without views', async ()
     const closeJson = (await closeRes.json()) as { closedTrade: { netPnlUsd: number } };
     assert.ok(closeJson.closedTrade.netPnlUsd > 0);
 
-    // 5. Run backtest endpoint
-    const btRes = await fetch(`${base}/api/backtest`, {
+    // 6. Deterministic synthetic backtest (explicit useLiveFeed: false) & real Bitget backtest
+    const btSynthRes = await fetch(`${base}/api/backtest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol: 'BTCUSDT', regime: 'MIXED_REALISTIC', candlesCount: 720 }),
+      body: JSON.stringify({
+        symbol: 'BTCUSDT',
+        regime: 'MIXED_REALISTIC',
+        candlesCount: 720,
+        useLiveFeed: false,
+      }),
     });
-    assert.equal(btRes.status, 200);
-    const btJson = (await btRes.json()) as { stats: { winRatePct: number; maxDrawdownPct: number } };
-    assert.ok(btJson.stats.winRatePct >= 75);
-    assert.ok(btJson.stats.maxDrawdownPct <= 2.5);
+    assert.equal(btSynthRes.status, 200);
+    const btSynthJson = (await btSynthRes.json()) as {
+      dataSource: string;
+      stats: { winRatePct: number; maxDrawdownPct: number };
+    };
+    assert.equal(btSynthJson.dataSource, 'synthetic-test');
+    assert.ok(btSynthJson.stats.winRatePct >= 75);
+    assert.ok(btSynthJson.stats.maxDrawdownPct <= 2.5);
+
+    const btLiveRes = await fetch(`${base}/api/backtest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'SOLUSDT', days: 7 }),
+    });
+    assert.equal(btLiveRes.status, 200);
+    const btLiveJson = (await btLiveRes.json()) as {
+      dataSource: string;
+      candlesTested: number;
+    };
+    assert.equal(btLiveJson.dataSource, 'bitget-ccxt');
+    assert.ok(btLiveJson.candlesTested >= 400);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

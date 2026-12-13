@@ -2,13 +2,7 @@ import { Router } from 'express';
 import { runBacktest } from '../bot/backtester.ts';
 import type { TradingBotEngine } from '../bot/botEngine.ts';
 import {
-  loadOhlcvDataset,
-  saveOhlcvDataset,
-  type ExportedOhlcvDataset,
-} from '../bot/datasetStore.ts';
-import {
   fetchBitgetHistoricalCandles,
-  fetchBitgetMarketData,
   generateSyntheticCandles,
   type SyntheticRegimeMode,
 } from '../bot/marketData.ts';
@@ -31,6 +25,7 @@ export function createBotRouter(bot: TradingBotEngine): Router {
       marketDataProvider: 'bitget-ccxt',
       botStatus: status.status,
       mode: status.mode,
+      polling: status.polling,
       timestamp: new Date().toISOString(),
     });
   });
@@ -53,59 +48,9 @@ export function createBotRouter(bot: TradingBotEngine): Router {
       });
       res.json(snapshot);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to fetch Bitget market data' });
-    }
-  });
-
-  router.post('/market/:symbol/export', requireBotAuth, async (req, res) => {
-    try {
-      const symbol = assertValidSymbol(req.params.symbol);
-      const rawTf = String(req.body?.timeframe ?? '15m');
-      const allowedTf: Timeframe[] = ['5m', '15m', '1h', '4h'];
-      const timeframe: Timeframe = allowedTf.includes(rawTf as Timeframe)
-        ? (rawTf as Timeframe)
-        : '15m';
-      const daysRaw = Number(req.body?.days ?? 7);
-      const days = Number.isFinite(daysRaw) ? Math.min(30, Math.max(1, daysRaw)) : 7;
-
-      const hist = await fetchBitgetHistoricalCandles({ symbol, timeframe, days });
-      const defaultFilename = `${hist.symbol.toLowerCase()}_perp_${days}d_${timeframe}.json`;
-      const filename =
-        typeof req.body?.filename === 'string' && req.body.filename.trim().length > 0
-          ? req.body.filename.trim()
-          : defaultFilename;
-
-      const dataset: ExportedOhlcvDataset = {
-        exchange: 'bitget',
-        provider: 'ccxt',
-        marketType: 'perpetual',
-        symbol: hist.symbol,
-        ccxtSymbol: hist.ccxtSymbol,
-        timeframe: hist.timeframe,
-        periodDays: days,
-        from: new Date(hist.candles[0].timestamp).toISOString(),
-        to: new Date(hist.candles[hist.candles.length - 1].timestamp).toISOString(),
-        count: hist.candles.length,
-        fundingRatePct: hist.fundingRatePct,
-        exportedAt: new Date().toISOString(),
-        candles: hist.candles,
-      };
-
-      const saved = saveOhlcvDataset(filename, dataset);
-      res.status(201).json({
-        ok: true,
-        file: saved.relativePath,
-        bytes: saved.bytes,
-        symbol: dataset.symbol,
-        ccxtSymbol: dataset.ccxtSymbol,
-        timeframe: dataset.timeframe,
-        periodDays: dataset.periodDays,
-        from: dataset.from,
-        to: dataset.to,
-        count: dataset.count,
-      });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to export Bitget OHLCV dataset' });
+      const msg = err instanceof Error ? err.message : 'Failed to fetch Bitget market data';
+      const status = msg.includes('Failed to fetch real Bitget') ? 502 : 400;
+      res.status(status).json({ error: msg });
     }
   });
 
@@ -127,8 +72,24 @@ export function createBotRouter(bot: TradingBotEngine): Router {
   });
 
   router.post('/bot/start', requireBotAuth, (req, res) => {
-    const resetCircuitBreaker = Boolean(req.body?.resetCircuitBreaker);
-    res.json(bot.start(resetCircuitBreaker));
+    try {
+      const resetCircuitBreaker = Boolean(req.body?.resetCircuitBreaker);
+      const autoPoll = req.body?.autoPoll !== false;
+      const pollIntervalMs =
+        req.body?.pollIntervalMs !== undefined
+          ? assertPositiveNumber(req.body.pollIntervalMs, 'pollIntervalMs')
+          : undefined;
+
+      res.json(
+        bot.start({
+          resetCircuitBreaker,
+          autoPoll,
+          pollIntervalMs,
+        }),
+      );
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start bot' });
+    }
   });
 
   router.post('/bot/stop', requireBotAuth, (_req, res) => {
@@ -141,10 +102,17 @@ export function createBotRouter(bot: TradingBotEngine): Router {
         req.body?.prices && typeof req.body.prices === 'object'
           ? (req.body.prices as Record<string, number>)
           : undefined;
-      const result = await bot.runTick(priceOverrides);
+      const useLiveFeed =
+        req.body?.useLiveFeed !== undefined ? Boolean(req.body.useLiveFeed) : undefined;
+      const result = await bot.runTick({
+        priceOverrides,
+        useLiveFeed,
+      });
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Tick failed' });
+      const msg = err instanceof Error ? err.message : 'Tick failed';
+      const status = msg.includes('Bitget market polling failed') || msg.includes('Failed to fetch') ? 502 : 400;
+      res.status(status).json({ error: msg });
     }
   });
 
@@ -168,7 +136,9 @@ export function createBotRouter(bot: TradingBotEngine): Router {
       });
       res.json(analysis);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Analysis failed' });
+      const msg = err instanceof Error ? err.message : 'Analysis failed';
+      const status = msg.includes('Failed to fetch real Bitget') ? 502 : 400;
+      res.status(status).json({ error: msg });
     }
   });
 
@@ -255,7 +225,7 @@ export function createBotRouter(bot: TradingBotEngine): Router {
     res.json({ count: positions.length, positions });
   });
 
-  router.post('/positions/:id/close', requireBotAuth, (req, res) => {
+  router.post('/positions/:id/close', requireBotAuth, async (req, res) => {
     try {
       const id = String(req.params.id || '').trim();
       if (!/^pos_[a-zA-Z0-9-]{4,20}$/.test(id)) {
@@ -267,7 +237,7 @@ export function createBotRouter(bot: TradingBotEngine): Router {
           ? assertPositiveNumber(req.body.exitPrice, 'exitPrice')
           : undefined;
 
-      const closedTrade = bot.closePosition(id, exitPrice);
+      const closedTrade = await bot.closePosition(id, exitPrice);
       res.json({ ok: true, closedTrade });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to close position';
@@ -289,6 +259,12 @@ export function createBotRouter(bot: TradingBotEngine): Router {
   router.post('/backtest', async (req, res) => {
     try {
       const symbol = assertValidSymbol(req.body?.symbol ?? 'BTCUSDT');
+      const allowedTf: Timeframe[] = ['5m', '15m', '1h', '4h'];
+      const rawTf = String(req.body?.timeframe ?? bot.getConfig().timeframe);
+      const timeframe: Timeframe = allowedTf.includes(rawTf as Timeframe)
+        ? (rawTf as Timeframe)
+        : bot.getConfig().timeframe;
+
       const allowedRegimes: SyntheticRegimeMode[] = [
         'UPTREND_PULLBACK',
         'DOWNTREND_PULLBACK',
@@ -302,48 +278,54 @@ export function createBotRouter(bot: TradingBotEngine): Router {
       const countRaw = Number(req.body?.candlesCount ?? 600);
       const count = Math.min(2000, Math.max(240, Number.isFinite(countRaw) ? Math.floor(countRaw) : 600));
       const seed = Number.isFinite(Number(req.body?.seed)) ? Number(req.body.seed) : 42;
-      const useLiveFeed = Boolean(req.body?.useLiveFeed);
+      const daysRaw = Number(req.body?.days ?? 7);
+      const days = Number.isFinite(daysRaw) ? Math.min(30, Math.max(3, Math.floor(daysRaw))) : 7;
+      const useLiveFeed = req.body?.useLiveFeed !== false;
 
-      let dataSource: 'custom-candles' | 'dataset-file' | 'bitget-ccxt' | 'synthetic' = 'synthetic';
-      let effectiveSymbol = symbol;
+      let dataSource: 'custom-candles' | 'bitget-ccxt' | 'synthetic-test' = 'synthetic-test';
       let candles = req.body?.candles ? assertValidCandles(req.body.candles) : undefined;
+      let periodMetadata: { days: number; timeframe: Timeframe; from: string; to: string } | undefined;
+
       if (candles) {
         dataSource = 'custom-candles';
-      } else if (typeof req.body?.datasetFile === 'string' && req.body.datasetFile.trim().length > 0) {
-        const dataset = loadOhlcvDataset(req.body.datasetFile.trim());
-        candles = dataset.candles;
-        effectiveSymbol = dataset.symbol;
-        dataSource = 'dataset-file';
       } else if (useLiveFeed) {
-        const live = await fetchBitgetMarketData({
+        const hist = await fetchBitgetHistoricalCandles({
           symbol,
-          timeframe: bot.getConfig().timeframe,
-          limit: Math.min(500, count),
+          timeframe,
+          days,
         });
-        if (live && live.candles.length >= 220) {
-          candles = live.candles;
-          dataSource = 'bitget-ccxt';
-        }
-      }
-
-      if (!candles) {
+        candles = hist.candles;
+        dataSource = 'bitget-ccxt';
+        periodMetadata = {
+          days: hist.days,
+          timeframe: hist.timeframe,
+          from: new Date(candles[0].timestamp).toISOString(),
+          to: new Date(candles[candles.length - 1].timestamp).toISOString(),
+        };
+      } else {
         candles = generateSyntheticCandles({
           symbol,
           count,
-          timeframe: bot.getConfig().timeframe,
+          timeframe,
           regime,
           seed,
         });
       }
 
       const report = runBacktest({
-        symbol: effectiveSymbol,
+        symbol,
         candles,
         config: bot.getConfig(),
       });
-      res.json({ dataSource, ...report });
+      res.json({
+        dataSource,
+        ...(periodMetadata ?? {}),
+        ...report,
+      });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Backtest failed' });
+      const msg = err instanceof Error ? err.message : 'Backtest failed';
+      const status = msg.includes('Bitget') ? 502 : 400;
+      res.status(status).json({ error: msg });
     }
   });
 

@@ -1,3 +1,4 @@
+import { calculateAtrStop, calculateAtrTakeProfit } from 'trendcraft';
 import { computeIndicatorSnapshot } from './indicators.ts';
 import type {
   BotConfig,
@@ -52,16 +53,16 @@ export function analyzeConfluenceSignal(params: {
 
   if (regime === 'HIGH_VOLATILITY') {
     rejectedReasons.push(
-      `Volatility filter triggered: ATR ${indicators.atrPct.toFixed(2)}% > max ${config.maxVolatilityPct.toFixed(2)}%`,
+      `TrendCraft Volatility filter triggered: ATR ${indicators.atrPct.toFixed(2)}% > max ${config.maxVolatilityPct.toFixed(2)}%`,
     );
   }
   if (regime === 'RANGING') {
     rejectedReasons.push(
-      `Sideways/chop filter triggered: ADX ${indicators.adx.adx.toFixed(1)} < ${config.adxTrendThreshold} or EMA50/200 unaligned`,
+      `TrendCraft Chop/ADX filter triggered: ADX=${indicators.adx.adx.toFixed(1)} < ${config.adxTrendThreshold}, Chop=${indicators.choppinessIndex.toFixed(1)}`,
     );
   }
 
-  // Evaluate LONG confluence factors (total max 100)
+  // LONG Confluence using TrendCraft indicators
   const longTrendAligned =
     indicators.price > indicators.ema50 &&
     indicators.ema50 > indicators.ema200 &&
@@ -90,11 +91,11 @@ export function analyzeConfluenceSignal(params: {
 
   const longFactors: ConfluenceFactor[] = [
     {
-      name: 'Macro Uptrend Alignment',
+      name: 'TrendCraft Macro EMA Alignment (21/50/200)',
       passed: longTrendAligned,
       score: longTrendAligned ? 25 : 0,
       maxScore: 25,
-      detail: `Price(${indicators.price}) > EMA50(${indicators.ema50}) > EMA200(${indicators.ema200})`,
+      detail: `Price(${indicators.price}) > EMA50(${indicators.ema50}) > EMA200(${indicators.ema200}), Supertrend=${indicators.supertrend.direction}`,
     },
     {
       name: 'Pullback Into Value + Reversal Candle',
@@ -107,21 +108,21 @@ export function analyzeConfluenceSignal(params: {
       detail: `RSI=${indicators.rsi}, %B=${indicators.bollinger.percentB}, EMA21=${indicators.ema21}`,
     },
     {
-      name: 'ADX Trend Strength & +DI Dominance',
+      name: 'TrendCraft DMI/ADX Trend Strength',
       passed: longAdxPass,
       score: longAdxPass ? 15 : 0,
       maxScore: 15,
-      detail: `ADX=${indicators.adx.adx}, +DI=${indicators.adx.plusDI}, -DI=${indicators.adx.minusDI}`,
+      detail: `ADX=${indicators.adx.adx}, +DI=${indicators.adx.plusDI}, -DI=${indicators.adx.minusDI}, Chop=${indicators.choppinessIndex}`,
     },
     {
-      name: 'Momentum Acceleration',
+      name: 'TrendCraft Momentum & Supertrend/PerfectOrder',
       passed: longMomentumPass,
       score: longMomentumPass ? 15 : 0,
       maxScore: 15,
-      detail: `MACD Hist=${indicators.macd.histogram} (prev ${indicators.macd.prevHistogram})`,
+      detail: `MACD Hist=${indicators.macd.histogram}, Supertrend=${indicators.supertrend.direction}, TCScore=${indicators.trendcraftScore}`,
     },
     {
-      name: 'Volatility & Volume Quality',
+      name: 'Volatility & VolumeMa Quality',
       passed: volatilitySafe && volumeConfirmed,
       score: (volatilitySafe ? 10 : 0) + (volumeConfirmed ? 5 : 0),
       maxScore: 15,
@@ -136,7 +137,7 @@ export function analyzeConfluenceSignal(params: {
     },
   ];
 
-  // Evaluate SHORT confluence factors (total max 100)
+  // SHORT Confluence using TrendCraft indicators
   const shortTrendAligned =
     indicators.price < indicators.ema50 &&
     indicators.ema50 < indicators.ema200 &&
@@ -163,11 +164,11 @@ export function analyzeConfluenceSignal(params: {
 
   const shortFactors: ConfluenceFactor[] = [
     {
-      name: 'Macro Downtrend Alignment',
+      name: 'TrendCraft Macro EMA Downtrend (21/50/200)',
       passed: shortTrendAligned,
       score: shortTrendAligned ? 25 : 0,
       maxScore: 25,
-      detail: `Price(${indicators.price}) < EMA50(${indicators.ema50}) < EMA200(${indicators.ema200})`,
+      detail: `Price(${indicators.price}) < EMA50(${indicators.ema50}) < EMA200(${indicators.ema200}), Supertrend=${indicators.supertrend.direction}`,
     },
     {
       name: 'Relief Bounce Rejection + RSI Sweet Spot',
@@ -180,21 +181,21 @@ export function analyzeConfluenceSignal(params: {
       detail: `RSI=${indicators.rsi}, %B=${indicators.bollinger.percentB}, EMA21=${indicators.ema21}`,
     },
     {
-      name: 'ADX Trend Strength & -DI Dominance',
+      name: 'TrendCraft DMI/ADX Bearish Strength',
       passed: shortAdxPass,
       score: shortAdxPass ? 15 : 0,
       maxScore: 15,
-      detail: `ADX=${indicators.adx.adx}, -DI=${indicators.adx.minusDI}, +DI=${indicators.adx.plusDI}`,
+      detail: `ADX=${indicators.adx.adx}, -DI=${indicators.adx.minusDI}, +DI=${indicators.adx.plusDI}, Chop=${indicators.choppinessIndex}`,
     },
     {
-      name: 'Bearish Momentum Acceleration',
+      name: 'TrendCraft Bearish Momentum & Supertrend',
       passed: shortMomentumPass,
       score: shortMomentumPass ? 15 : 0,
       maxScore: 15,
-      detail: `MACD Hist=${indicators.macd.histogram} (prev ${indicators.macd.prevHistogram})`,
+      detail: `MACD Hist=${indicators.macd.histogram}, Supertrend=${indicators.supertrend.direction}`,
     },
     {
-      name: 'Volatility & Volume Quality',
+      name: 'Volatility & VolumeMa Quality',
       passed: volatilitySafe && volumeConfirmed,
       score: (volatilitySafe ? 10 : 0) + (volumeConfirmed ? 5 : 0),
       maxScore: 15,
@@ -240,18 +241,18 @@ export function analyzeConfluenceSignal(params: {
     action = 'LONG';
     chosenFactors = longFactors;
     reasons.push(
-      `High-probability LONG confluence (${longScore}/100): uptrend pullback with ADX ${indicators.adx.adx} and RSI ${indicators.rsi}`,
+      `TrendCraft LONG confluence (${longScore}/100): uptrend pullback with ADX=${indicators.adx.adx}, RSI=${indicators.rsi}, Supertrend=${indicators.supertrend.direction}`,
     );
   } else if (shortHardGate && shortScore > longScore) {
     action = 'SHORT';
     chosenFactors = shortFactors;
     reasons.push(
-      `High-probability SHORT confluence (${shortScore}/100): downtrend rejection with ADX ${indicators.adx.adx} and RSI ${indicators.rsi}`,
+      `TrendCraft SHORT confluence (${shortScore}/100): downtrend rejection with ADX=${indicators.adx.adx}, RSI=${indicators.rsi}, Supertrend=${indicators.supertrend.direction}`,
     );
   } else {
     if (confidence < config.minConfidenceScore) {
       rejectedReasons.push(
-        `Confluence score ${confidence}/100 is below strict threshold ${config.minConfidenceScore}/100`,
+        `TrendCraft confluence score ${confidence}/100 is below threshold ${config.minConfidenceScore}/100`,
       );
     }
     if (!longPullbackZone && regime === 'TRENDING_UP') {
@@ -268,26 +269,60 @@ export function analyzeConfluenceSignal(params: {
   const entryPrice = roundPrice(indicators.price);
   const minStopDist = entryPrice * 0.0035;
   const maxStopDist = entryPrice * 0.03;
-  const rawStopDist = indicators.atr * config.stopLossAtrMultiplier;
-  const stopDistance = Math.min(maxStopDist, Math.max(minStopDist, rawStopDist));
-
-  const tp1Distance = Math.max(entryPrice * 0.0025, indicators.atr * config.tp1AtrMultiplier);
-  const tp2Distance = Math.max(tp1Distance * 1.4, indicators.atr * config.tp2AtrMultiplier);
+  const effectiveAtrForSl = Math.min(
+    maxStopDist / config.stopLossAtrMultiplier,
+    Math.max(minStopDist / config.stopLossAtrMultiplier, indicators.atr),
+  );
 
   let stopLoss: number | null = null;
   let takeProfit1: number | null = null;
   let takeProfit2: number | null = null;
 
   if (action === 'LONG') {
-    stopLoss = roundPrice(entryPrice - stopDistance);
-    takeProfit1 = roundPrice(entryPrice + tp1Distance);
-    takeProfit2 = roundPrice(entryPrice + tp2Distance);
+    stopLoss = roundPrice(
+      calculateAtrStop(entryPrice, effectiveAtrForSl, config.stopLossAtrMultiplier, 'long'),
+    );
+    takeProfit1 = roundPrice(
+      calculateAtrTakeProfit(
+        entryPrice,
+        Math.max((entryPrice * 0.0025) / config.tp1AtrMultiplier, indicators.atr),
+        config.tp1AtrMultiplier,
+        'long',
+      ),
+    );
+    takeProfit2 = roundPrice(
+      calculateAtrTakeProfit(
+        entryPrice,
+        Math.max((entryPrice * 0.004) / config.tp2AtrMultiplier, indicators.atr),
+        config.tp2AtrMultiplier,
+        'long',
+      ),
+    );
   } else if (action === 'SHORT') {
-    stopLoss = roundPrice(entryPrice + stopDistance);
-    takeProfit1 = roundPrice(entryPrice - tp1Distance);
-    takeProfit2 = roundPrice(entryPrice - tp2Distance);
+    stopLoss = roundPrice(
+      calculateAtrStop(entryPrice, effectiveAtrForSl, config.stopLossAtrMultiplier, 'short'),
+    );
+    takeProfit1 = roundPrice(
+      calculateAtrTakeProfit(
+        entryPrice,
+        Math.max((entryPrice * 0.0025) / config.tp1AtrMultiplier, indicators.atr),
+        config.tp1AtrMultiplier,
+        'short',
+      ),
+    );
+    takeProfit2 = roundPrice(
+      calculateAtrTakeProfit(
+        entryPrice,
+        Math.max((entryPrice * 0.004) / config.tp2AtrMultiplier, indicators.atr),
+        config.tp2AtrMultiplier,
+        'short',
+      ),
+    );
   }
 
+  const stopDistance = stopLoss !== null ? Math.abs(entryPrice - stopLoss) : 0;
+  const tp1Distance = takeProfit1 !== null ? Math.abs(takeProfit1 - entryPrice) : 0;
+  const tp2Distance = takeProfit2 !== null ? Math.abs(takeProfit2 - entryPrice) : 0;
   const blendedReward =
     tp1Distance * config.tp1CloseRatio + tp2Distance * (1 - config.tp1CloseRatio);
   const riskRewardRatio =
@@ -297,6 +332,7 @@ export function analyzeConfluenceSignal(params: {
 
   return {
     symbol,
+    strategyEngine: 'trendcraft-confluence',
     action,
     confidence,
     regime,
